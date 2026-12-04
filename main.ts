@@ -1,23 +1,44 @@
-// Undervisited Radar: rank the next Roblox breakout.
+// Undervisited Radar: rank the Roblox games most likely to break out.
 //
-// Reads every snapshot (*.in) in the input directory, and for each one
-// writes {"ranked": [...]} to <id>.out in the output directory.
+// Reads every snapshot file <id>.in in the input directory, where a snapshot
+// is one JSON object {"snapshot_date": ..., "games": [...]}, and writes
+// <id>.out containing {"ranked": [...]} with at most 10 eligible game ids
+// (visits < 25000), most likely to pass 100,000 total visits within the
+// 30 days after the snapshot first.
 //
-// Method: a gradient-boosted-tree ensemble (3 seeds x 260 depth-3 trees,
-// fitted in model.json) regresses log1p(visits gained in the 30 days
-// after the snapshot) from 22 per-game features: level, recent means,
-// log-linear growth slopes over 14 and 7 days, spike shape, favourite
-// share, session length, age, and snapshot-relative versions of the
-// same. Games are ranked by predicted total (predicted gain + current
-// visits); every game predicted to reach 55,000 total visits is picked
-// (at most 10, else the single best). One exception: when the
-// established games (25,000+ visits) are shrinking as a group — their
-// last-3-days visits under 0.93x their first-3-days — the week is a
-// "nothing broke out" week and the answer is the empty list.
+// The forecaster is a small gradient-boosted ensemble (three models of 260
+// depth-limited trees each) fitted on the kit's practice snapshots. It
+// predicts log1p of a game's visits over the next 30 days from 22 features
+// describing the game's recent daily-visits shape, its staying power
+// (favorites share, session length) and the snapshot's own momentum.
+// A drift gate over the established games detects dead weeks, where the
+// correct answer is an empty list.
+//
+// Deterministic: no network, no randomness, no clock reads.
 
-import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
+import { join, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+
+// ---------------------------------------------------------------- model types
+
+type TreeNode = {
+  v: number;
+  f?: number;
+  t?: number;
+  l?: TreeNode;
+  r?: TreeNode;
+};
+
+type EnsembleModel = {
+  base: number;
+  trees: TreeNode[];
+};
+
+type ModelFile = {
+  lr: number;
+  models: EnsembleModel[];
+};
 
 type Game = {
   id: string;
@@ -25,217 +46,253 @@ type Game = {
   favorites: number;
   avg_session_min: number;
   days_since_release: number;
-  daily_visits: number[];
+  daily: number[]; // always length 14 after padding
 };
 
-type TreeNode = {
-  f?: number;
-  t?: number;
-  l?: TreeNode;
-  r?: TreeNode;
-  v: number;
-};
+// ------------------------------------------------------------------- helpers
 
-type Model = { base: number; trees: TreeNode[] };
-type ModelFile = { lr: number; models: Model[] };
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const s = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(s.length / 2);
+  if (s.length % 2 === 1) return s[mid];
+  return (s[mid - 1] + s[mid]) / 2;
+}
 
-const HERE = dirname(fileURLToPath(import.meta.url));
-const MODEL: ModelFile = JSON.parse(
-  readFileSync(join(HERE, 'model.json'), 'utf8'),
-);
+function mean(values: number[]): number {
+  if (values.length === 0) return 0;
+  let sum = 0;
+  for (const v of values) sum += v;
+  return sum / values.length;
+}
 
-const ELIGIBLE_UNDER = 25000;
-const DRIFT_GATE = 0.93;
-const PICK_TOTAL = 55000;
-const MAX_PICKS = 10;
-
-// Least-squares slope of ys over xs = 0..n-1 (what numpy.polyfit
-// returns for a degree-1 fit).
-function slope(ys: number[]): number {
+// Least-squares slope of y on x = 0..n-1.
+function slopeOf(ys: number[]): number {
   const n = ys.length;
-  let sx = 0;
-  let sy = 0;
-  for (let i = 0; i < n; i++) {
-    sx += i;
-    sy += ys[i];
-  }
-  const mx = sx / n;
-  const my = sy / n;
+  if (n < 2) return 0;
+  const xbar = (n - 1) / 2;
+  const ybar = mean(ys);
   let num = 0;
   let den = 0;
   for (let i = 0; i < n; i++) {
-    num += (i - mx) * (ys[i] - my);
-    den += (i - mx) * (i - mx);
+    num += (i - xbar) * (ys[i] - ybar);
+    den += (i - xbar) * (i - xbar);
   }
-  return den === 0 ? 0 : num / den;
+  if (den === 0) return 0;
+  return num / den;
 }
 
-function median(xs: number[]): number {
-  const s = [...xs].sort((a, b) => a - b);
-  const m = Math.floor(s.length / 2);
-  return s.length % 2 === 1 ? s[m] : (s[m - 1] + s[m]) / 2;
+// Population standard deviation.
+function popStd(values: number[]): number {
+  if (values.length === 0) return 0;
+  const m = mean(values);
+  let acc = 0;
+  for (const v of values) acc += (v - m) * (v - m);
+  return Math.sqrt(acc / values.length);
 }
 
-// The game's 14 daily counts, oldest first; shorter records (the
-// brief's example carries 7) are left-padded with zeros.
-function days14(g: Game): number[] {
-  const d = g.daily_visits.map((x) => Number(x));
-  if (d.length >= 14) return d.slice(d.length - 14);
-  return [...new Array<number>(14 - d.length).fill(0), ...d];
+// Index of the first maximum.
+function argmaxFirst(values: number[]): number {
+  let best = 0;
+  for (let i = 1; i < values.length; i++) {
+    if (values[i] > values[best]) best = i;
+  }
+  return best;
 }
 
-function slope14Of(d: number[]): number {
-  return slope(d.map((x) => Math.log1p(x)));
+function expm1(z: number): number {
+  return Math.exp(z) - 1;
 }
 
-function slope7Of(d: number[]): number {
-  return slope(d.slice(7).map((x) => Math.log1p(x)));
+// ------------------------------------------------------------ snapshot intake
+
+// Coerce one raw record into a Game, or return null when it is unusable.
+function coerceGame(raw: unknown): Game | null {
+  if (typeof raw !== "object" || raw === null) return null;
+  const g = raw as Record<string, unknown>;
+  if (typeof g.id !== "string") return null;
+  const num = (v: unknown): number =>
+    typeof v === "number" && Number.isFinite(v) ? v : 0;
+  const rawDaily = Array.isArray(g.daily_visits) ? g.daily_visits : [];
+  let daily = rawDaily.map(num);
+  if (daily.length > 14) daily = daily.slice(daily.length - 14);
+  while (daily.length < 14) daily.unshift(0); // left-pad with zeros
+  return {
+    id: g.id,
+    visits: num(g.visits),
+    favorites: num(g.favorites),
+    avg_session_min: num(g.avg_session_min),
+    days_since_release: num(g.days_since_release),
+    daily,
+  };
 }
 
-// The 22 features, in the exact order the model was fitted on.
+// ------------------------------------------------------------------ features
+
+type GameStats = {
+  slope14: number;
+  slope7: number;
+  last3: number;
+};
+
+function gameStats(g: Game): GameStats {
+  const d = g.daily;
+  const logd = d.map((v) => Math.log1p(v));
+  const slope14 = slopeOf(logd);
+  const slope7 = slopeOf(logd.slice(7));
+  const last3 = (d[11] + d[12] + d[13]) / 3;
+  return { slope14, slope7, last3 };
+}
+
+// The 22 features, in the exact order the fitted model expects.
 function features(
   g: Game,
+  st: GameStats,
   ctx: number,
-  medSlope14: number,
-  medLast3: number,
+  medSnapLast3: number,
 ): number[] {
-  const d = days14(g);
+  const d = g.daily;
+  const visits = g.visits;
   const last1 = d[13];
-  const sumLast3 = d[11] + d[12] + d[13];
-  const last3 = sumLast3 / 3;
+  const last3 = st.last3;
   const first3 = (d[0] + d[1] + d[2]) / 3;
-  let sumLast7 = 0;
-  let sumPrev7 = 0;
-  let sum14 = 0;
-  let mx = d[0];
-  let argmx = 0;
-  for (let i = 0; i < 14; i++) {
-    sum14 += d[i];
-    if (i >= 7) sumLast7 += d[i];
-    else sumPrev7 += d[i];
-    if (d[i] > mx) {
-      mx = d[i];
-      argmx = i;
-    }
-  }
-  const last7 = sumLast7 / 7;
-  const prev7 = sumPrev7 / 7;
-  const mean14 = sum14 / 14;
-  const s14 = slope14Of(d);
-  const s7 = slope7Of(d);
-  let varSum = 0;
-  for (let i = 0; i < 14; i++) varSum += (d[i] - mean14) * (d[i] - mean14);
-  const cv = Math.sqrt(varSum / 14) / (mean14 + 1.0);
-  const fav = g.favorites / Math.max(1, g.visits);
+  const last7 = mean(d.slice(7, 14));
+  const prev7 = mean(d.slice(0, 7));
+  const mean14 = mean(d);
+  const sum14 = d.reduce((a, b) => a + b, 0);
+  const favShare = g.favorites / Math.max(1, visits);
+  const sess = g.avg_session_min;
   return [
-    Math.log1p(g.visits),
-    Math.log1p(last3),
-    Math.log1p(last7),
-    Math.log1p(last1),
-    Math.log((last3 + 1) / (first3 + 1)),
-    Math.log((last7 + 1) / (prev7 + 1)),
-    s14,
-    s7,
-    mx / (mean14 + 1.0),
-    13 - argmx,
-    cv,
-    fav,
-    g.avg_session_min,
-    Math.log1p(g.days_since_release),
-    sumLast3 / Math.max(1.0, sum14),
-    last1 / (last3 + 1.0),
-    s7 * fav * 100,
-    s7 * g.avg_session_min,
-    ctx,
-    s7 - medSlope14,
-    Math.log((last3 + 1) / (medLast3 + 1)),
-    s7,
+    Math.log1p(visits), // 1
+    Math.log1p(last3), // 2
+    Math.log1p(last7), // 3
+    Math.log1p(last1), // 4
+    Math.log((last3 + 1) / (first3 + 1)), // 5
+    Math.log((last7 + 1) / (prev7 + 1)), // 6
+    st.slope14, // 7
+    st.slope7, // 8
+    Math.max(...d) / (mean14 + 1), // 9
+    13 - argmaxFirst(d), // 10
+    popStd(d) / (mean14 + 1), // 11
+    favShare, // 12
+    sess, // 13
+    Math.log1p(g.days_since_release), // 14
+    (d[11] + d[12] + d[13]) / Math.max(1, sum14), // 15
+    last1 / (last3 + 1), // 16
+    st.slope7 * favShare * 100, // 17
+    st.slope7 * sess, // 18
+    ctx, // 19
+    st.slope7 - ctx, // 20 (ctx is the median of snap_slopes)
+    Math.log((last3 + 1) / (medSnapLast3 + 1)), // 21
+    st.slope7, // 22
   ];
 }
 
-function treePredict(node: TreeNode, x: number[]): number {
-  let n = node;
-  while (n.f !== undefined) {
-    n = x[n.f] <= (n.t as number) ? (n.l as TreeNode) : (n.r as TreeNode);
+// ---------------------------------------------------------------- prediction
+
+function treeValue(node: TreeNode, x: number[]): number {
+  let cur = node;
+  while (cur.f !== undefined && cur.l !== undefined && cur.r !== undefined) {
+    cur = x[cur.f] <= (cur.t as number) ? cur.l : cur.r;
   }
-  return n.v;
+  return cur.v;
 }
 
-function predictLogFuture(x: number[]): number {
+function predict(model: ModelFile, x: number[]): number {
   let total = 0;
-  for (const model of MODEL.models) {
-    let pred = model.base;
-    for (const tree of model.trees) {
-      pred += MODEL.lr * treePredict(tree, x);
-    }
+  for (const m of model.models) {
+    let pred = m.base;
+    for (const tree of m.trees) pred += model.lr * treeValue(tree, x);
     total += pred;
   }
-  return total / MODEL.models.length;
+  return total / model.models.length;
 }
 
-// Established games' recent momentum, from the raw daily counts:
-// sum of the last 3 days over sum of the first 3 days, across every
-// game at 25,000+ visits. No established games -> 1 (no gate).
-function establishedDrift(games: Game[]): number {
-  let last = 0;
-  let first = 0;
-  let seen = false;
+// --------------------------------------------------------------- decision rule
+
+function rankSnapshot(model: ModelFile, games: Game[]): string[] {
+  // Drift gate over the established games (visits >= 25000): the ratio of
+  // their last three days to their first three days. A platform sliding
+  // backwards means a dead week — answer with an empty list.
+  let driftNum = 0;
+  let driftDen = 0;
+  let bigCount = 0;
   for (const g of games) {
-    if (g.visits < ELIGIBLE_UNDER) continue;
-    seen = true;
-    const d = g.daily_visits;
-    for (let i = 0; i < Math.min(3, d.length); i++) first += d[i];
-    for (let i = Math.max(0, d.length - 3); i < d.length; i++) last += d[i];
+    if (g.visits >= 25000) {
+      bigCount++;
+      driftNum += g.daily[11] + g.daily[12] + g.daily[13];
+      driftDen += g.daily[0] + g.daily[1] + g.daily[2];
+    }
   }
-  if (!seen) return 1;
-  return last / Math.max(1, first);
-}
+  const drift = bigCount === 0 || driftDen === 0 ? 1 : driftNum / driftDen;
+  if (drift < 0.93) return [];
 
-function rankSnapshot(games: Game[]): string[] {
-  if (establishedDrift(games) < DRIFT_GATE) return [];
-  const eligible = games.filter((g) => g.visits < ELIGIBLE_UNDER);
+  const eligible = games.filter((g) => g.visits < 25000);
   if (eligible.length === 0) return [];
 
-  const slopes14: number[] = [];
-  const last3s: number[] = [];
-  for (const g of eligible) {
-    const d = days14(g);
-    slopes14.push(slope14Of(d));
-    last3s.push((d[11] + d[12] + d[13]) / 3);
-  }
-  const ctx = median(slopes14);
-  const medSlope14 = median(slopes14);
-  const medLast3 = median(last3s);
+  // Snapshot context over eligible games only.
+  const stats = eligible.map(gameStats);
+  const ctx = median(stats.map((s) => s.slope14));
+  const medSnapLast3 = median(stats.map((s) => s.last3));
 
-  const scored = eligible.map((g) => {
-    const x = features(g, ctx, medSlope14, medLast3);
-    const predFuture = Math.expm1(predictLogFuture(x));
-    return { id: g.id, total: predFuture + g.visits };
+  const scored = eligible.map((g, i) => {
+    const x = features(g, stats[i], ctx, medSnapLast3);
+    const pred = predict(model, x);
+    return { id: g.id, total: g.visits + expm1(pred) };
   });
-  scored.sort((a, b) =>
-    b.total - a.total || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  const picks: string[] = [];
-  for (const s of scored) {
-    if (s.total >= PICK_TOTAL && picks.length < MAX_PICKS) picks.push(s.id);
-  }
-  if (picks.length === 0) picks.push(scored[0].id);
-  return picks;
+  const byTotalDesc = (a: { id: string; total: number }, b: { id: string; total: number }) =>
+    b.total - a.total || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+  const candidates = scored.filter((s) => s.total >= 55000).sort(byTotalDesc);
+  // Pick-cap experiment: in a week whose eligible games are, on median,
+  // sliding (ctx < 0), extra picks mostly dilute the score — cap at 5.
+  const cap = ctx < 0 ? 5 : 10;
+  if (candidates.length > 0) return candidates.slice(0, cap).map((s) => s.id);
+
+  // Nothing clears the bar: fall back to the single best-looking game.
+  const best = [...scored].sort(byTotalDesc)[0];
+  return best ? [best.id] : [];
+}
+
+// ---------------------------------------------------------------------- main
+
+function loadModel(): ModelFile {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const raw = readFileSync(join(here, "model.json"), "utf8");
+  return JSON.parse(raw) as ModelFile;
 }
 
 function main(): void {
-  const inDir = process.argv[2] ?? '/input';
-  const outDir = process.argv[3] ?? '/output';
-  mkdirSync(outDir, { recursive: true });
-  const files = readdirSync(inDir)
-    .filter((f) => f.endsWith('.in'))
-    .sort();
-  for (const file of files) {
-    const raw = readFileSync(join(inDir, file), 'utf8').replace(/^\uFEFF/, '');
-    const snapshot = JSON.parse(raw) as { games: Game[] };
-    const ranked = rankSnapshot(snapshot.games);
-    const id = file.slice(0, -'.in'.length);
-    writeFileSync(join(outDir, `${id}.out`), JSON.stringify({ ranked }));
+  const inputDir = process.argv[2] ?? "/input";
+  const outputDir = process.argv[3] ?? "/output";
+  const model = loadModel();
+  mkdirSync(outputDir, { recursive: true });
+
+  let entries: string[] = [];
+  try {
+    entries = readdirSync(inputDir).filter((f) => f.endsWith(".in")).sort();
+  } catch {
+    return; // no readable input directory: nothing to do
+  }
+
+  for (const file of entries) {
+    const id = file.slice(0, -".in".length);
+    let ranked: string[] = [];
+    try {
+      const text = readFileSync(join(inputDir, file), "utf8");
+      const snap = JSON.parse(text) as { games?: unknown[] };
+      const rawGames = Array.isArray(snap.games) ? snap.games : [];
+      const games: Game[] = [];
+      for (const raw of rawGames) {
+        const g = coerceGame(raw);
+        if (g !== null) games.push(g);
+      }
+      ranked = rankSnapshot(model, games);
+    } catch {
+      ranked = []; // a malformed snapshot must not stop the other files
+    }
+    writeFileSync(join(outputDir, `${id}.out`), JSON.stringify({ ranked }));
   }
 }
 
